@@ -45,12 +45,14 @@ function esc(s){return String(s).replace(/[&<>"']/g,function(c){return"&#"+c.cha
 function go(h){if(location.hash.slice(1)===h)route();else location.hash=h}
 function msg(m){var d=document.createElement("p");d.textContent=m;d.style.color="var(--ac)";app.prepend(d);scrollTo(0,0)}
 async function api(u,body){var h={};if(token)h["x-token"]=token;if(pw)h["x-admin"]=encodeURIComponent(pw);var o={headers:h};
-if(body){o.method="POST";if(body instanceof FormData)o.body=body;else{h["content-type"]="application/json";o.body=JSON.stringify(body)}}
+if(body){o.method="POST";if(body instanceof Blob){o.body=body;h["content-type"]="image/jpeg"}else{h["content-type"]="application/json";o.body=JSON.stringify(body)}}
 var r=await fetch(u,o),j=await r.json().catch(function(){return{}});if(!r.ok)throw new Error(j.error||"Xatolik yuz berdi (rasm juda katta bo’lishi mumkin)");return j}
+function shrink(f){return createImageBitmap(f).then(function(b){var k=Math.min(1,1600/b.width),c=document.createElement("canvas");c.width=Math.round(b.width*k);c.height=Math.round(b.height*k);c.getContext("2d").drawImage(b,0,0,c.width,c.height);return new Promise(function(r){c.toBlob(r,"image/jpeg",0.85)})})}
+async function upl(f){return(await api("/api/upload",await shrink(f))).url}
 function field(id,l,type){return'<label>'+l+'</label><input id="'+id+'" type="'+(type||"text")+'">'}
 function form(){return'<div class="f">'+field("t","Asar nomi")+field("g","Janr")+field("d","Tavsif")+field("cv","Muqova","file")+'<p><button id="ma">Asar qo’shish</button></p></div>'}
-function bindForm(kind){$("ma").onclick=async function(){var f=new FormData();f.append("title",$("t").value);f.append("genre",$("g").value);f.append("desc",$("d").value);f.append("kind",kind);if($("cv").files[0])f.append("cover",$("cv").files[0]);
-try{var m=await api("/api/manga",f);db.push(m);go("m-"+m.id)}catch(e){msg(e.message)}}}
+function bindForm(kind){$("ma").onclick=async function(){var b=this;b.disabled=true;
+try{var f=$("cv").files[0],m=await api("/api/manga",{title:$("t").value,genre:$("g").value,desc:$("d").value,kind:kind,cover:f?await upl(f):""});db.push(m);go("m-"+m.id)}catch(e){b.disabled=false;msg(e.message)}}}
 function list(){var h=location.hash.slice(1),t=q.value.toLowerCase();
 var base=db.filter(function(m){return t||h==="janrlar"||(h==="ijod"?!!m.u:!m.u)}),gs=[];base.forEach(function(m){if(gs.indexOf(m.genre)<0)gs.push(m.genre)});
 var l=base.filter(function(m){return(!genre||m.genre===genre)&&m.title.toLowerCase().indexOf(t)>=0});
@@ -62,8 +64,9 @@ function find(id){return db.find(function(m){return m.id==id})}
 function detail(id){var m=find(id);if(!m)return list();var own=pw||(me&&m.u===me);
 app.innerHTML='<div class="row"><img src="'+esc(m.cover)+'" alt=""><div><h2>'+esc(m.title)+'</h2><span class="mu">'+esc(m.genre)+'</span><p>'+esc(m.desc)+'</p></div></div><h2>Boblar</h2>'+m.chapters.map(function(c){return'<div class="ch" data-c="'+c.id+'"><span>'+esc(c.title)+'</span><span class="mu">'+c.pages.length+' bet</span></div>'}).join("")+(own?'<h2>Bob qo’shish</h2><div class="f">'+field("cn","Bob nomi")+'<label>Rasmlar</label><input id="cf" type="file" accept="image/*" multiple><p><button id="ca">Bobni qo’shish</button></p></div>':"");
 app.querySelectorAll("[data-c]").forEach(function(c){c.onclick=function(){go("r-"+id+"-"+c.dataset.c)}});
-if(own)$("ca").onclick=async function(){var f=new FormData(),b=this;f.append("title",$("cn").value);[].forEach.call($("cf").files,function(x){f.append("pages",x)});b.disabled=true;
-try{var n=await api("/api/manga/"+id+"/chapters",f);db[db.indexOf(m)]=n;detail(id)}catch(e){b.disabled=false;msg(e.message)}}}
+if(own)$("ca").onclick=async function(){var b=this,fs=[].slice.call($("cf").files).sort(function(x,y){return x.name.localeCompare(y.name,undefined,{numeric:true})}),u=[];b.disabled=true;
+try{for(var i=0;i<fs.length;i++){b.textContent=(i+1)+"/"+fs.length+" yuklanmoqda…";u.push(await upl(fs[i]))}
+var n=await api("/api/manga/"+id+"/chapters",{title:$("cn").value,pages:u});db[db.indexOf(m)]=n;detail(id)}catch(e){b.disabled=false;b.textContent="Bobni qo’shish";msg(e.message)}}}
 function read(id,n){var m=find(id);if(!m)return list();var i=m.chapters.findIndex(function(c){return c.id==n});if(i<0)return detail(id);var c=m.chapters[i];
 var nav='<div class="nav">'+(i>0?'<button class="g" data-n="'+m.chapters[i-1].id+'">← Oldingi</button>':"")+'<button class="g" data-b="1">Boblar</button>'+(i<m.chapters.length-1?'<button data-n="'+m.chapters[i+1].id+'">Keyingi →</button>':"")+'</div>';
 app.innerHTML='<h2>'+esc(m.title)+' – '+esc(c.title)+'</h2>'+nav+'<div class="rd">'+c.pages.map(function(p){return'<img src="'+esc(p)+'" alt="" loading="lazy">'}).join("")+'</div>'+nav;scrollTo(0,0);

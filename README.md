@@ -1,23 +1,11 @@
 # Manga World
 
-## Kompyuterda ishga tushirish (Windows)
-1. https://nodejs.org dan Node.js (LTS) o'rnating.
-2. Zipni oching, papka manzil qatoriga `cmd` yozib Enter bosing.
-3. Buyruqlar (parolni o'zingiznikiga almashtiring):
+Vercel'da ishlaydi: `public/` — sayt, `api/index.js` — server qismi.
 
-       npm install
-       set ADMIN_PASSWORD=sirparol
-       npm start
+## Vercel'da bir martalik sozlash
+1. Vercel → loyiha (wildbek) → **Storage** → **Blob** yarating (rasmlar uchun) va loyihaga ulang.
+2. Xuddi shu joydan **Upstash Redis** (Marketplace) yarating va ulang (asarlar va foydalanuvchilar uchun).
+3. **Settings → Environment Variables**: `ADMIN_PASSWORD` (o'z parolingiz) va `SESSION_SECRET` (uzun tasodifiy matn) qo'shing.
+4. **Deployments** → oxirgisi → **Redeploy**.
 
-4. Brauzerda: http://localhost:3000
-
-Linux/macOS: `ADMIN_PASSWORD=sirparol npm start`
-
-## Ma'lumotlar
-Hammasi `data` papkasida (yoki DATA_DIR): db.json, users.json, uploads. Zaxira nusxa oling.
-Server qayta yoqilsa, foydalanuvchilar qaytadan kiradi.
-
-## Internetga joylashdan oldin
-- HTTPS (Nginx + certbot) shart, aks holda parollar ochiq uzatiladi.
-- Kirish urinishlariga cheklov, asarlarni o'chirish/moderatsiya va to'lov hali yo'q.
-- Faqat ruxsat olingan yoki o'zingiz tarjima qilgan kontentni joylang.
+Parollar bazada hash ko'rinishida saqlanadi. Admin paroli faqat Vercel'da turadi.
