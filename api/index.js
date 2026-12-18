@@ -13,11 +13,13 @@ if (restUrl) {
   const parse = v => (v === null || v === undefined ? null : JSON.parse(v));
   redis = {
     get: async k => parse(await c.get(k)),
-    set: async (k, v, o) => o && o.nx ? c.set(k, JSON.stringify(v), 'NX') : c.set(k, JSON.stringify(v)),
+    set: async (k, v, o = {}) => { const a = [k, JSON.stringify(v)]; if (o.ex) a.push('EX', o.ex); if (o.nx) a.push('NX'); return c.set(...a); },
     incr: k => c.incr(k),
     expire: (k, sec) => c.expire(k, sec),
     sadd: (k, m) => c.sadd(k, m),
     smembers: k => c.smembers(k),
+    srem: (k, m) => c.srem(k, m),
+    del: k => c.del(k),
     mget: async keys => (await c.mget(...keys)).map(parse)
   };
 }
@@ -96,6 +98,17 @@ async function loadAll() {
   return items.filter(Boolean).sort((a, b) => a.id - b.id);
 }
 
+// ---------- Tasdiq tizimi ----------
+// Foydalanuvchi asari/bobi st:'pending' bilan saqlanadi va admin tasdiqlaguncha boshqalarga ko'rinmaydi.
+// st yo'q bo'lsa (eski yoki admin qo'shgan) — tasdiqlangan hisoblanadi.
+const chOk = c => c.st !== 'pending';
+function view(m, u, admin) {
+  if (admin) return m;                                   // admin hammasini ko'radi
+  const mine = !!u && m.u === u;
+  if (m.st === 'pending' && !mine) return null;          // tasdiqlanmagan asar — faqat egasiga
+  return mine ? m : Object.assign({}, m, { chapters: m.chapters.filter(chOk) });
+}
+
 const app = express();
 app.use(express.json({ limit: '100kb' }));
 const wrap = f => (q, s) => f(q, s).catch(e => { console.error(e); s.status(500).json({ error: 'Server xatosi' }); });
@@ -112,33 +125,144 @@ app.use(async (q, s, next) => {
   next();
 });
 
-const login = (res, name) => res.json({ token: makeToken(name), name });
+// ---------- Hisob: ro'yxatdan o'tish, kirish, parolni tiklash ----------
+const login = (res, u) => res.json({ token: makeToken(u.name), name: u.name, full: u.full || '' });
+const normEmail = v => String(v || '').trim().toLowerCase();
+const normPhone = v => { let d = String(v || '').replace(/\D/g, ''); if (d.length === 9) d = '998' + d; return /^998\d{9}$/.test(d) ? '+' + d : ''; };
+const okEmail = e => e.length <= 100 && /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(e);
+const maskEmail = e => e.replace(/^(.).*(@.*)$/, '$1***$2');
+const newCode = () => String(crypto.randomInt(100000, 1000000));
+const codeHash = (scope, code) => sign('code:' + scope + ':' + code);
+const fail = (s, msg, st) => s.status(st || 400).json({ error: msg });
 
-app.post('/api/register', limit('reg', 5, 3600), wrap(async (q, s) => {
-  const name = cleanName(q.body.name), p = String(q.body.password || '');
-  const bad = checkName(name);
-  if (bad) return s.status(400).json({ error: bad });
-  if (p.length < 6 || p.length > 100) return s.status(400).json({ error: "Parol 6-100 belgi bo'lsin" });
-  const salt = crypto.randomBytes(16).toString('hex');
-  // nx: bir xil nom ikkinchi marta olinishi mumkin emas (bir vaqtda urinishda ham)
-  const ok = await redis.set('user:' + nameKey(name), { name, salt, hash: await hash(p, salt) }, { nx: true });
-  if (!ok) return s.status(400).json({ error: 'Bu nom band' });
-  login(s, name);
+// Xat yuborish: RESEND_API_KEY (Resend) yoki SMTP_* (masalan Gmail) sozlangan bo'lsa ishlaydi
+const mailOn = () => !!(process.env.RESEND_API_KEY || process.env.SMTP_HOST);
+const mailFrom = () => process.env.MAIL_FROM || (process.env.SMTP_USER ? 'Manga World <' + process.env.SMTP_USER + '>' : 'Manga World <onboarding@resend.dev>');
+async function sendMail(to, subject, text) {
+  if (process.env.RESEND_API_KEY) {
+    const r = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + process.env.RESEND_API_KEY, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ from: mailFrom(), to: [to], subject, text })
+    });
+    if (!r.ok) throw new Error('Resend ' + r.status + ' ' + await r.text());
+  } else {
+    const port = +process.env.SMTP_PORT || 465;
+    const t = require('nodemailer').createTransport({ host: process.env.SMTP_HOST, port, secure: port === 465, auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS } });
+    await t.sendMail({ from: mailFrom(), to, subject, text });
+  }
+}
+
+// Nom, email va telefon — hammasi noyob. Biri band bo'lsa hech narsa saqlanmaydi.
+async function createUser(rec) {
+  const k = nameKey(rec.name);
+  if (!(await redis.set('user:' + k, rec, { nx: true }))) return 'Bu nom band';
+  if (!(await redis.set('email:' + rec.email, k, { nx: true }))) { await redis.del('user:' + k); return "Bu email allaqachon ro'yxatdan o'tgan"; }
+  if (!(await redis.set('phone:' + rec.phone, k, { nx: true }))) { await redis.del('user:' + k); await redis.del('email:' + rec.email); return "Bu telefon raqam allaqachon ro'yxatdan o'tgan"; }
+  return null;
+}
+
+// Yozayotganda "bu nom band" deb ko'rsatish uchun
+app.get('/api/check-login', limit('chk', 60, 600), wrap(async (q, s) => {
+  const n = cleanName(q.query.login), bad = checkName(n);
+  if (bad) return s.json({ free: false, error: bad });
+  s.json((await redis.get('user:' + nameKey(n))) ? { free: false, error: 'Bu nom band' } : { free: true });
 }));
 
+// 1-qadam: ma'lumotlarni tekshirish. Pochta sozlangan bo'lsa emailga kod yuboriladi.
+app.post('/api/register', limit('reg', 30, 3600), wrap(async (q, s) => {
+  const b = q.body, full = cleanName(clip(b.full, 40)), name = cleanName(b.login), email = normEmail(b.email), phone = normPhone(b.phone), p = String(b.password || '');
+  if (full.length < 2) return fail(s, 'Ismingizni kiriting');
+  const bad = checkName(name); if (bad) return fail(s, bad);
+  if (!okEmail(email)) return fail(s, "Email noto'g'ri");
+  if (!phone) return fail(s, "Telefon raqam noto'g'ri (masalan +998901234567)");
+  if (p.length < 6 || p.length > 100) return fail(s, "Parol 6-100 belgi bo'lsin");
+  const key = nameKey(name);
+  if (await redis.get('user:' + key)) return fail(s, 'Bu nom band');
+  if (await redis.get('email:' + email)) return fail(s, "Bu email allaqachon ro'yxatdan o'tgan");
+  if (await redis.get('phone:' + phone)) return fail(s, "Bu telefon raqam allaqachon ro'yxatdan o'tgan");
+  const salt = crypto.randomBytes(16).toString('hex');
+  const rec = { name, full, email, phone, salt, hash: await hash(p, salt) };
+  if (!mailOn()) { // pochta sozlanmagan: kodsiz, darhol ochiladi (parolni tiklab bo'lmaydi)
+    const e = await createUser(rec); if (e) return fail(s, e);
+    return login(s, rec);
+  }
+  const held = await redis.get('pend:' + key); // tasdiq kutayotgan nom boshqa emailga band
+  if (held && held.rec.email !== email) return fail(s, 'Bu nom band');
+  // Xat yuborish qattiq cheklanadi: spam va birovning emailiga ko'p xat yuborishning oldini oladi
+  if (await hit('rl:mailip:' + clientIp(q), 3600) > 8 || await hit('rl:mailto:' + email, 3600) > 3) return s.status(429).json({ error: TOO_MANY });
+  const code = newCode();
+  await redis.set('pend:' + key, { rec: Object.assign(rec, { ev: 1 }), code: codeHash('pend:' + key, code), tries: 0 }, { ex: 900 });
+  try {
+    await sendMail(email, 'Manga World: tasdiqlash kodi', 'Tasdiqlash kodingiz: ' + code + "\n\nKod 15 daqiqa amal qiladi. Agar bu siz bo'lmasangiz, xatni e'tiborsiz qoldiring.");
+  } catch (e) { console.error('mail', e); await redis.del('pend:' + key); return fail(s, "Xat yuborib bo'lmadi. Keyinroq urinib ko'ring", 502); }
+  s.json({ verify: true, email: maskEmail(email) });
+}));
+
+// 2-qadam: emailga kelgan kodni kiritish — hisob shu yerda yaratiladi
+app.post('/api/register/verify', limit('regv', 20, 600), wrap(async (q, s) => {
+  const key = nameKey(cleanName(q.body.login)), pend = await redis.get('pend:' + key);
+  if (!pend) return fail(s, "Kod muddati tugagan. Qaytadan ro'yxatdan o'ting");
+  if (pend.tries >= 5) { await redis.del('pend:' + key); return fail(s, "Juda ko'p xato urinish. Qaytadan ro'yxatdan o'ting"); }
+  if (!same(codeHash('pend:' + key, String(q.body.code || '').trim()), pend.code)) {
+    pend.tries++; await redis.set('pend:' + key, pend, { ex: 900 });
+    return fail(s, "Kod noto'g'ri");
+  }
+  const e = await createUser(pend.rec); if (e) return fail(s, e);
+  await redis.del('pend:' + key);
+  login(s, pend.rec);
+}));
+
+// Kirish: faqat foydalanuvchi nomi va parol
 app.post('/api/login', limit('login', 10, 600), wrap(async (q, s) => {
-  const key = nameKey(cleanName(q.body.name));
+  const key = nameKey(cleanName(q.body.login || q.body.name));
   // Bitta akkauntni turli IP'lardan terib ko'rishga qarshi
   if (await hit('rl:loginname:' + key, 900) > 20) return s.status(429).json({ error: TOO_MANY });
   const u = await redis.get('user:' + key);
   const h = await hash(String(q.body.password || '').slice(0, 100), u ? u.salt : DUMMY_SALT);
   if (!u || !same(h, u.hash)) return s.status(401).json({ error: "Nom yoki parol noto'g'ri" });
-  login(s, u.name);
+  login(s, u);
+}));
+
+// Parolni tiklash: nom yoki email kiritiladi, emailga 6 xonali kod yuboriladi
+const idKey = async id => { id = String(id || '').trim(); return id.includes('@') ? await redis.get('email:' + normEmail(id)) : nameKey(cleanName(id)); };
+app.post('/api/forgot', limit('forgot', 10, 3600), wrap(async (q, s) => {
+  if (!mailOn()) return fail(s, 'Parolni tiklash hozircha mavjud emas', 503);
+  const key = await idKey(q.body.id || q.body.email || q.body.login);
+  const u = key && await redis.get('user:' + key);
+  // Hisob bor-yo'qligi javobdan bilinmasligi uchun javob doim bir xil
+  if (u && u.email && await hit('rl:forgotacct:' + key, 3600) <= 3) {
+    const code = newCode();
+    await redis.set('reset:' + key, { code: codeHash('reset:' + key, code), tries: 0 }, { ex: 900 });
+    try { await sendMail(u.email, 'Manga World: parolni tiklash', 'Parolni tiklash kodi: ' + code + "\n\nKod 15 daqiqa amal qiladi. Agar siz so'ramagan bo'lsangiz, xatni e'tiborsiz qoldiring."); }
+    catch (e) { console.error('mail', e); }
+  }
+  s.json({ ok: true, message: "Agar bunday hisob mavjud bo'lsa, emailga tiklash kodi yuborildi" });
+}));
+
+app.post('/api/reset', limit('reset', 10, 600), wrap(async (q, s) => {
+  const pw = String(q.body.password || ''), BAD = "Kod noto'g'ri yoki muddati tugagan";
+  if (pw.length < 6 || pw.length > 100) return fail(s, "Parol 6-100 belgi bo'lsin");
+  const key = await idKey(q.body.id || q.body.email || q.body.login), r = key && await redis.get('reset:' + key);
+  if (!r) return fail(s, BAD);
+  if (r.tries >= 5) { await redis.del('reset:' + key); return fail(s, BAD); }
+  if (!same(codeHash('reset:' + key, String(q.body.code || '').trim()), r.code)) {
+    r.tries++; await redis.set('reset:' + key, r, { ex: 900 });
+    return fail(s, BAD);
+  }
+  const u = await redis.get('user:' + key); if (!u) return fail(s, BAD);
+  u.salt = crypto.randomBytes(16).toString('hex'); u.hash = await hash(pw, u.salt);
+  await redis.set('user:' + key, u); await redis.del('reset:' + key);
+  login(s, u);
 }));
 
 app.get('/api/me', (q, s) => s.json({ name: who(q) }));
 app.post('/api/admin', (q, s) => isAdmin(q) ? s.json({ ok: true }) : s.status(401).json({ error: "Parol noto'g'ri" }));
-app.get('/api/manga', wrap(async (q, s) => s.json(await loadAll())));
+app.get('/api/manga', wrap(async (q, s) => {
+  const u = who(q), admin = isAdmin(q);
+  s.set('Cache-Control', 'no-store'); // javob foydalanuvchiga qarab farq qiladi
+  s.json((await loadAll()).map(m => view(m, u, admin)).filter(Boolean));
+}));
 
 // Rasm yuklash: brauzer rasmni siqib yuboradi (JPEG, ~1 MB), Vercel limiti 4.5 MB
 app.post('/api/upload', limit('up', 300, 3600, byUser, true), express.raw({ type: 'image/jpeg', limit: '4mb' }), wrap(async (q, s) => {
@@ -156,7 +280,9 @@ app.post('/api/manga', limit('mk', 20, 3600, byUser, true), wrap(async (q, s) =>
   const cv = q.body.cover;
   if (cv && !okUrl(cv)) return s.status(400).json({ error: 'Muqova noto\'g\'ri' });
   await ensureMigrated();
-  const m = { id: Date.now(), title, genre: clip(q.body.genre, 30) || 'Boshqa', desc: clip(q.body.desc, 2000), cover: cv || '/cover.svg', chapters: [] };
+  if (u && (await loadAll()).filter(x => x.u === u && x.st === 'pending').length >= 5)
+    return s.status(400).json({ error: "Sizda tasdiq kutayotgan asarlar ko'p. Avval ular tasdiqlansin" });
+  const m = { id: Date.now(), title, genre: clip(q.body.genre, 30) || 'Boshqa', desc: clip(q.body.desc, 2000), cover: cv || '/cover.svg', chapters: [], st: u ? 'pending' : 'ok' };
   if (u) m.u = u;
   // Yangi kalit: boshqa so'rov bilan to'qnashmaslik uchun nx
   for (let i = 0; i < 5; i++, m.id++) { if (await redis.set('manga:' + m.id, m, { nx: true })) break; }
@@ -173,8 +299,41 @@ app.post('/api/manga/:id/chapters', limit('ch', 60, 3600, byUser, true), wrap(as
   if (!isAdmin(q) && !(u && m.u === u)) return s.status(403).json({ error: "Ruxsat yo'q" });
   const pages = Array.isArray(q.body.pages) ? q.body.pages : [];
   if (!pages.length || pages.length > 300 || !pages.every(okUrl)) return s.status(400).json({ error: 'Rasm kerak' });
+  const admin = isAdmin(q);
+  if (!admin && m.chapters.filter(c => c.st === 'pending').length >= 20) return s.status(400).json({ error: "Tasdiq kutayotgan boblar ko'p" });
   const n = m.chapters.length ? m.chapters[m.chapters.length - 1].id + 1 : 1;
-  m.chapters.push({ id: n, title: clip(q.body.title, 100) || n + '-bob', pages });
+  const ch = { id: n, title: clip(q.body.title, 100) || n + '-bob', pages };
+  if (!admin) ch.st = 'pending';
+  m.chapters.push(ch);
+  await redis.set(key, m); s.json(m);
+}));
+
+// Admin tasdig'i: asarni va uning hozirgi barcha boblarini tasdiqlaydi
+app.post('/api/manga/:id/approve', wrap(async (q, s) => {
+  if (!isAdmin(q)) return s.status(403).json({ error: "Ruxsat yo'q" });
+  if (!validId(q.params.id)) return s.status(404).json({ error: 'Topilmadi' });
+  const key = 'manga:' + q.params.id, m = await redis.get(key);
+  if (!m) return s.status(404).json({ error: 'Topilmadi' });
+  m.st = 'ok'; m.chapters.forEach(c => { delete c.st; });
+  await redis.set(key, m); s.json(m);
+}));
+
+// Rad etish / o'chirish: admin yoki asar egasi
+app.delete('/api/manga/:id', limit('del', 30, 3600, byUser, true), wrap(async (q, s) => {
+  if (!validId(q.params.id)) return s.status(404).json({ error: 'Topilmadi' });
+  const key = 'manga:' + q.params.id, m = await redis.get(key), u = who(q);
+  if (!m) return s.status(404).json({ error: 'Topilmadi' });
+  if (!isAdmin(q) && !(u && m.u === u)) return s.status(403).json({ error: "Ruxsat yo'q" });
+  await redis.del(key); await redis.srem('manga:ids', String(q.params.id));
+  s.json({ ok: true });
+}));
+
+app.delete('/api/manga/:id/chapters/:cid', limit('del', 30, 3600, byUser, true), wrap(async (q, s) => {
+  if (!validId(q.params.id)) return s.status(404).json({ error: 'Topilmadi' });
+  const key = 'manga:' + q.params.id, m = await redis.get(key), u = who(q);
+  if (!m) return s.status(404).json({ error: 'Topilmadi' });
+  if (!isAdmin(q) && !(u && m.u === u)) return s.status(403).json({ error: "Ruxsat yo'q" });
+  m.chapters = m.chapters.filter(c => String(c.id) !== String(q.params.cid));
   await redis.set(key, m); s.json(m);
 }));
 
