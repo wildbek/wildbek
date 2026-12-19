@@ -66,7 +66,7 @@ function go(h){if(location.hash.slice(1)===h)route();else location.hash=h}
 function msg(m,ok){app.querySelectorAll(".msg").forEach(function(x){x.remove()});var d=document.createElement("p");d.className="msg";d.textContent=m;d.style.color=ok?"#4ade80":"var(--ac)";app.prepend(d);scrollTo(0,0)}
 async function api(u,body,method){var h={};if(token)h["x-token"]=token;if(pw)h["x-admin"]=encodeURIComponent(pw);var o={headers:h};
 if(body){o.method=method||"POST";h["content-type"]="application/json";o.body=JSON.stringify(body)}else if(method)o.method=method;
-var r=await fetch(u,o),j=await r.json().catch(function(){return{}});if(!r.ok){var e=new Error(j.error||"Xatolik yuz berdi");e.status=r.status;throw e}return j}
+var r=await fetch(u,o),j=await r.json().catch(function(){return{}});if(!r.ok){var e=new Error(j.error||"Server javob bermadi (kod "+r.status+"). Saytni va serverni yangilab, qayta urinib ko’ring");e.status=r.status;throw e}return j}
 
 /* ---------- Rasmlar: brauzerda siqiladi (JPEG), keyin /api/upload ga yuboriladi ---------- */
 function loadImg(file){return new Promise(function(res,rej){var u=URL.createObjectURL(file),i=new Image();i.onload=function(){URL.revokeObjectURL(u);res(i)};i.onerror=function(){URL.revokeObjectURL(u);rej(new Error("Rasmni o’qib bo’lmadi: "+file.name))};i.src=u})}
@@ -133,7 +133,7 @@ async function loadProf(range){if(!me)return null;prof=await api("/api/profile"+
 function login(){if(me)return go("profil");
 app.innerHTML='<div class="auth"><h2>Kirish</h2><div class="f">'+field("un","Foydalanuvchi nomi")+field("up","Parol","password")+'<p><button id="in">Kirish</button></p><p class="mu"><a href="#tiklash">Parolni unutdingizmi?</a></p><p class="mu">Hisobingiz yo’qmi? <a href="#royxat">Ro’yxatdan o’tish</a></p></div></div>';
 enter(["un","up"],"in");
-$("in").onclick=async function(){var b=this;b.disabled=true;try{var j=await api("/api/login",{login:$("un").value,password:$("up").value});await setUser(j.token,j.name);go("profil")}catch(e){b.disabled=false;msg(e.message)}}}
+$("in").onclick=async function(){var b=this;b.disabled=true;try{var v=$("un").value,j=await api("/api/login",{login:v,name:v,password:$("up").value});await setUser(j.token,j.name);go("profil")}catch(e){b.disabled=false;msg(e.message)}}}
 function register(){if(me)return go("profil");
 app.innerHTML='<div class="auth"><h2>Ro’yxatdan o’tish</h2><div class="f">'+field("rf","Ismingiz")+field("rl","Login (foydalanuvchi nomi)")+'<small id="rlm" class="hint"></small>'+field("re","Email","email")+field("rp","Telefon raqam (+998…)","tel")+field("rw","Parol (kamida 6 belgi)","password")+field("rw2","Parolni takrorlang","password")+'<p><button id="rg">Davom etish</button></p><p class="mu">Hisobingiz bormi? <a href="#kirish">Kirish</a></p></div></div>';
 var tm;$("rl").oninput=function(){clearTimeout(tm);var v=this.value.trim(),h=$("rlm");h.textContent="";h.className="hint";if(!v)return;

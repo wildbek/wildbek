@@ -215,7 +215,7 @@ app.post('/api/register/verify', limit('regv', 20, 600), wrap(async (q, s) => {
 }));
 
 // Kirish: faqat foydalanuvchi nomi va parol
-app.post('/api/login', limit('login', 10, 600), wrap(async (q, s) => {
+app.post('/api/login', limit('login', 30, 600), wrap(async (q, s) => {
   const key = nameKey(cleanName(q.body.login || q.body.name));
   // Bitta akkauntni turli IP'lardan terib ko'rishga qarshi
   if (await hit('rl:loginname:' + key, 900) > 20) return s.status(429).json({ error: TOO_MANY });
