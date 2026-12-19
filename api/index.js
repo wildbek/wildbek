@@ -19,6 +19,7 @@ if (restUrl) {
     sadd: (k, m) => c.sadd(k, m),
     smembers: k => c.smembers(k),
     srem: (k, m) => c.srem(k, m),
+    scard: k => c.scard(k),
     del: k => c.del(k),
     mget: async keys => (await c.mget(...keys)).map(parse)
   };
@@ -182,7 +183,7 @@ app.post('/api/register', limit('reg', 30, 3600), wrap(async (q, s) => {
   if (await redis.get('email:' + email)) return fail(s, "Bu email allaqachon ro'yxatdan o'tgan");
   if (await redis.get('phone:' + phone)) return fail(s, "Bu telefon raqam allaqachon ro'yxatdan o'tgan");
   const salt = crypto.randomBytes(16).toString('hex');
-  const rec = { name, full, email, phone, salt, hash: await hash(p, salt) };
+  const rec = { name, full, email, phone, salt, hash: await hash(p, salt), at: Date.now() };
   if (!mailOn()) { // pochta sozlanmagan: kodsiz, darhol ochiladi (parolni tiklab bo'lmaydi)
     const e = await createUser(rec); if (e) return fail(s, e);
     return login(s, rec);
@@ -221,6 +222,7 @@ app.post('/api/login', limit('login', 10, 600), wrap(async (q, s) => {
   const u = await redis.get('user:' + key);
   const h = await hash(String(q.body.password || '').slice(0, 100), u ? u.salt : DUMMY_SALT);
   if (!u || !same(h, u.hash)) return s.status(401).json({ error: "Nom yoki parol noto'g'ri" });
+  await touch(key);
   login(s, u);
 }));
 
@@ -254,6 +256,103 @@ app.post('/api/reset', limit('reset', 10, 600), wrap(async (q, s) => {
   u.salt = crypto.randomBytes(16).toString('hex'); u.hash = await hash(pw, u.salt);
   await redis.set('user:' + key, u); await redis.del('reset:' + key);
   login(s, u);
+}));
+
+// ---------- Shaxsiy profil ----------
+const need = (q, s) => { const n = who(q); if (!n) { s.status(401).json({ error: 'Avval tizimga kiring' }); return null; } return { name: n, key: nameKey(n) }; };
+const dayStr = (off = 0) => new Date(Date.now() + 5 * 36e5 - off * 864e5).toISOString().slice(0, 10); // O'zbekiston vaqti (UTC+5)
+const brief = m => ({ id: m.id, title: m.title, cover: m.cover, total: m.chapters.length });
+// Seriya: ketma-ket necha kun sayt ishlatilgan
+async function touch(key) {
+  const t = dayStr(), st = (await redis.get('streak:' + key)) || { n: 0, last: '' };
+  if (st.last === t) return st;
+  st.n = st.last === dayStr(1) ? st.n + 1 : 1; st.last = t;
+  await redis.set('streak:' + key, st);
+  return st;
+}
+// Ko'rinadigan asar (tasdiqlanmagan boshqalarniki yo'q)
+async function visibleManga(id, name) {
+  if (!validId(id)) return null;
+  await ensureMigrated();
+  const m = await redis.get('manga:' + id);
+  return m ? view(m, name, false) : null;
+}
+
+app.get('/api/profile', limit('prof', 120, 600, byUser), wrap(async (q, s) => {
+  const me = need(q, s); if (!me) return;
+  s.set('Cache-Control', 'no-store');
+  const u = await redis.get('user:' + me.key);
+  if (!u) return s.status(401).json({ error: 'Avval tizimga kiring' });
+  const streak = await touch(me.key);
+  const all = await loadAll(), byId = new Map(all.map(m => [String(m.id), view(m, me.name, false)]));
+  const hist = (await redis.get('hist:' + me.key)) || {}, lib = (await redis.get('lib:' + me.key)) || {};
+  const list = l => (lib[l] || []).map(id => byId.get(String(id))).filter(Boolean).map(brief);
+  const cont = Object.entries(hist).sort((a, b) => b[1].t - a[1].t).map(([id, h]) => {
+    const m = byId.get(String(id)); if (!m) return null;
+    return Object.assign(brief(m), { chapter: h.c, index: m.chapters.findIndex(c => c.id === h.c) + 1, t: h.t });
+  }).filter(Boolean).slice(0, 12);
+  const n = q.query.range === 'month' ? 30 : 7, days = [];
+  for (let i = n - 1; i >= 0; i--) days.push(dayStr(i));
+  const counts = (await redis.mget(...days.map(d => 'd:' + me.key + ':' + d))).map(v => Number(v) || 0);
+  const works = all.filter(m => m.u === me.name).map(m => ({ id: m.id, title: m.title, cover: m.cover, st: m.st || 'ok', chapters: m.chapters.length, pending: m.chapters.filter(c => c.st === 'pending').length }));
+  s.json({
+    name: u.name, full: u.full || '', email: u.email || '', phone: u.phone || '', avatar: u.av || '', banner: u.bn || '', joined: u.at || null,
+    stats: { chapters: await redis.scard('read:' + me.key), streak: streak.n, works: works.length },
+    continue: cont, library: { reading: list('reading'), saved: list('saved') },
+    chart: { days, counts }, works
+  });
+}));
+
+// Bob ochilganda sayt shu so'rovni yuboradi: davom ettirish, o'qilgan boblar soni, statistika
+app.post('/api/progress', limit('prog', 120, 600, byUser), wrap(async (q, s) => {
+  const me = need(q, s); if (!me) return;
+  const id = String(q.body.manga), cid = Number(q.body.chapter);
+  const m = Number.isInteger(cid) && await visibleManga(id, me.name);
+  if (!m || !m.chapters.some(c => c.id === cid)) return fail(s, 'Topilmadi', 404);
+  const hist = (await redis.get('hist:' + me.key)) || {};
+  hist[id] = { c: cid, t: Date.now() };
+  await redis.set('hist:' + me.key, Object.fromEntries(Object.entries(hist).sort((a, b) => b[1].t - a[1].t).slice(0, 100)));
+  const lib = (await redis.get('lib:' + me.key)) || {};
+  lib.reading = [id].concat((lib.reading || []).map(String).filter(x => x !== id)).slice(0, 200);
+  await redis.set('lib:' + me.key, lib);
+  const isNew = await redis.sadd('read:' + me.key, id + ':' + cid); // 1 — bu bob birinchi marta o'qildi
+  if (isNew) { const k = 'd:' + me.key + ':' + dayStr(); if (await redis.incr(k) === 1) await redis.expire(k, 40 * 86400); }
+  await touch(me.key);
+  s.json({ ok: true, new: !!isNew });
+}));
+
+// Kutubxona: list = 'reading' (o'qiyotganlar) yoki 'saved' (saqlanganlar); on=false — olib tashlash
+app.post('/api/library', limit('lib', 120, 600, byUser), wrap(async (q, s) => {
+  const me = need(q, s); if (!me) return;
+  const id = String(q.body.manga), l = q.body.list, on = q.body.on !== false;
+  if (!['reading', 'saved'].includes(l)) return fail(s, "Noto'g'ri so'rov");
+  if (!(await visibleManga(id, me.name))) return fail(s, 'Topilmadi', 404);
+  const lib = (await redis.get('lib:' + me.key)) || {}, cur = (lib[l] || []).map(String).filter(x => x !== id);
+  lib[l] = on ? [id].concat(cur).slice(0, 200) : cur;
+  await redis.set('lib:' + me.key, lib);
+  s.json({ ok: true, list: l, on });
+}));
+
+// Shaxsiy ma'lumotlar: ism, avatar, orqa fon (rasmlar /api/upload orqali yuklangan manzil bo'lishi kerak)
+app.post('/api/profile/update', limit('pupd', 20, 3600, byUser), wrap(async (q, s) => {
+  const me = need(q, s); if (!me) return;
+  const u = await redis.get('user:' + me.key); if (!u) return s.status(401).json({ error: 'Avval tizimga kiring' });
+  const b = q.body;
+  if ('full' in b) { const f = cleanName(clip(b.full, 40)); if (f.length < 2) return fail(s, 'Ism kamida 2 belgi'); u.full = f; }
+  for (const [f, k] of [['avatar', 'av'], ['banner', 'bn']]) if (f in b) { if (b[f] && !okUrl(b[f])) return fail(s, "Rasm manzili noto'g'ri"); u[k] = b[f] || ''; }
+  await redis.set('user:' + me.key, u);
+  s.json({ ok: true, full: u.full || '', avatar: u.av || '', banner: u.bn || '' });
+}));
+
+app.post('/api/password', limit('pw', 10, 3600, byUser), wrap(async (q, s) => {
+  const me = need(q, s); if (!me) return;
+  const u = await redis.get('user:' + me.key); if (!u) return s.status(401).json({ error: 'Avval tizimga kiring' });
+  const pw = String(q.body.password || '');
+  if (pw.length < 6 || pw.length > 100) return fail(s, "Parol 6-100 belgi bo'lsin");
+  if (!same(await hash(String(q.body.old || '').slice(0, 100), u.salt), u.hash)) return fail(s, "Eski parol noto'g'ri", 401);
+  u.salt = crypto.randomBytes(16).toString('hex'); u.hash = await hash(pw, u.salt);
+  await redis.set('user:' + me.key, u);
+  s.json({ ok: true });
 }));
 
 app.get('/api/me', (q, s) => s.json({ name: who(q) }));
